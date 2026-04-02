@@ -113,6 +113,33 @@ Design a novel, thermodynamically stable variants of the input crystal by fillin
 
 # Output your hypotheses below:
 # """
+PROMPT_PATTERN_CSP_ZEROSHOT = """You are an expert computational materials scientist specializing in crystal structure prediction. Your task is to predict the ground state crystal structure of {compound}.
+
+Propose one distinct, physically realistic polymorph that might represent a low-energy structure for {compound}. Consider likely coordination environments, bonding motifs, and lattice geometry that would minimize the total energy.
+
+Key considerations:
+1. Ensure proper atomic coordination based on chemical principles
+2. Maintain reasonable bond lengths and angles
+3. Avoid isolated atoms, overlapping atoms, or unrealistic coordination environments
+4. Consider common structure types observed in similar compounds
+5. Apply knowledge of electronegativity and ionic radius to predict a reasonable structure
+
+Format requirements:
+Each proposed structure must be formatted in JSON with the following structure:
+{{
+    "0": {{
+        "formula": "{compound}",
+        "{fmt}": "{fmt}_format_string"
+    }}
+}}
+
+Use proper JSON escaping for newlines (\\n) and other special characters.
+
+IMPORTANT: Please output only the structure data in clean JSON format with no additional text, code blocks, or explanations.
+
+Output your ground state structure prediction below:
+"""
+
 PROMPT_PATTERN_CSP = """You are an expert computational materials scientist specializing in crystal structure prediction. Your task is to predict the ground state crystal structure of {compound}.
 
 Propose {rep_size} distinct, physically realistic polymorphs that might represent the ground state (lowest energy) structure for {compound}. Consider different space groups, coordination environments, and bonding motifs that would minimize the total energy.
@@ -142,6 +169,77 @@ IMPORTANT: Please output only the structure data in clean JSON format with no ad
 
 Output your ground state polymorph prediction below:
 """
+
+
+PROMPT_PATTERN_CSP_MEMORY_ZEROSHOT = """You are an expert computational materials scientist specializing in crystal structure prediction. Your task is to predict the ground state crystal structure of {compound}.
+
+You are given memory distilled from a previous evolutionary search on the same composition. Positive memories correspond to low-energy structures that survived selection. Negative memories correspond to high-energy structures that were rejected. Learn the structural patterns associated with success and failure, but do not copy any memory example verbatim.
+
+Trajectory memory:
+{memory}
+
+Now propose {rep_size} distinct, physically realistic polymorphs for {compound}. Focus on motifs that resemble the positive memories and avoid motifs that resemble the negative memories.
+
+Key considerations for each structure:
+1. Keep the exact target composition {compound}
+2. Ensure reasonable coordination, bond lengths, and lattice geometry
+3. Avoid isolated atoms, overlapping atoms, and clearly high-energy motifs
+4. Prefer motifs that are compatible with the lower-energy memories after relaxation
+
+Format requirements:
+Each proposed structure must be formatted in JSON with the following structure:
+{{
+    "i": {{
+        "formula": "{compound}",
+        "{fmt}": "{fmt}_format_string"
+    }}
+}}
+
+Use proper JSON escaping for newlines (\\n) and other special characters.
+
+IMPORTANT: Please output only the structure data in clean JSON format with no additional text, code blocks, or explanations.
+
+Output your ground state polymorph prediction below:
+"""
+
+PROMPT_PATTERN_CSP_MEMORY_REF = """You are an expert computational materials scientist specializing in crystal structure prediction. Your task is to predict the ground state crystal structure of {compound}.
+
+You are given two information sources:
+1. Reference structures that illustrate plausible structure motifs for this composition class
+2. Trajectory memory distilled from a previous evolutionary search on the same composition, where positive memories are low-energy survivors and negative memories are rejected high-energy structures
+
+Use both sources together: use the references for broad motif inspiration, and use the trajectory memory to prefer patterns associated with lower energy after evaluation. Do not copy any structure verbatim.
+
+Reference structures:
+{references}
+
+Trajectory memory:
+{memory}
+
+Now propose {rep_size} distinct, physically realistic polymorphs for {compound}. Focus on motifs that resemble the positive memories and avoid motifs that resemble the negative memories.
+
+Key considerations for each structure:
+1. Keep the exact target composition {compound}
+2. Ensure reasonable coordination, bond lengths, and lattice geometry
+3. Avoid isolated atoms, overlapping atoms, and clearly high-energy motifs
+4. Prefer motifs that are compatible with the lower-energy memories after relaxation
+
+Format requirements:
+Each proposed structure must be formatted in JSON with the following structure:
+{{
+    "i": {{
+        "formula": "{compound}",
+        "{fmt}": "{fmt}_format_string"
+    }}
+}}
+
+Use proper JSON escaping for newlines (\\n) and other special characters.
+
+IMPORTANT: Please output only the structure data in clean JSON format with no additional text, code blocks, or explanations.
+
+Output your ground state polymorph prediction below:
+"""
+
 
 # You are an expert material scientist. Your task is to design {rep_size} novel, thermodynamically stable variants of Lithium Zirconium Chloride structures with the general formula (Li2ZrCl6)*n, where n represents different multiples of the base composition. No isolated or overlapped atoms are allowed. You may refer to the reference structures provided below as inspiration, but ensure you propose novel atomic arrangements beyond simple atomic substitution.
 

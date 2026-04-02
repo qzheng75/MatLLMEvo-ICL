@@ -7,6 +7,7 @@ from pathlib import Path
 
 from pymatgen.core.structure import Structure
 from pymatgen.core.composition import Composition
+from .path_utils import resolve_project_path
 
 
 def validate_data_files() -> bool:
@@ -21,7 +22,7 @@ def load_seed_structures(data_path: str = "data/band_gap_processed_5000.csv",
     
     try:
         # Try to load from specified data path
-        data_file = Path(data_path)
+        data_file = resolve_project_path(data_path)
         if data_file.exists():
             print(f"Loading seed structures from: {data_file}")
             return _load_from_bandgap_data(data_file, task, random_seed)

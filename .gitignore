@@ -13,3 +13,6 @@ analysis/
 visualization/
 logs/
 results/
+artifacts/
+prompts/
+*.pdf

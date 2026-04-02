@@ -1,5 +1,6 @@
 import asyncio
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Dict, List, Optional, Union
 import yaml
 from copy import deepcopy
@@ -8,14 +9,36 @@ import os
 import re
 
 
-import weave
-WEAVE_AVAILABLE = True
+try:
+    import weave
+    WEAVE_AVAILABLE = True
+except ImportError:
+    WEAVE_AVAILABLE = False
+
+    class _WeaveShim:
+        @staticmethod
+        def op():
+            def decorator(func):
+                return func
+            return decorator
+
+        @staticmethod
+        def init(*args, **kwargs):
+            return None
+
+    weave = _WeaveShim()
 
 from transformers import AutoTokenizer, AutoModelForCausalLM, pipeline
 import torch
 import litellm
-from vllm import LLM, SamplingParams
-VLLM_AVAILABLE = True
+
+try:
+    from vllm import LLM, SamplingParams
+    VLLM_AVAILABLE = True
+except ImportError:
+    LLM = None
+    SamplingParams = None
+    VLLM_AVAILABLE = False
 
 def load_models_and_credentials(models_file="models.yaml", credentials_file="credentials.yaml"):
     """Load configuration files with proper error handling."""
@@ -157,7 +180,7 @@ class Generation:
         self.vllm_model_name = None
         self.vllm_model = None
 
-        self.executor = weave.ThreadPoolExecutor(max_workers=max_workers)
+        self.executor = ThreadPoolExecutor(max_workers=max_workers)
         self._closed = False
 
     def __enter__(self):
@@ -338,7 +361,10 @@ class Generation:
                 **kwargs,
             )
         except Exception as e:
-            raise RuntimeError(f"LiteLLM generation failed for model {model_name}") from e
+            raise RuntimeError(
+                f"LiteLLM generation failed for model {model_name}: "
+                f"{type(e).__name__}: {e}"
+            ) from e
         
         text = response.choices[0].message.content
         return {
@@ -412,6 +438,10 @@ class Generation:
 
     def _load_vllm_model(self, model_name, **vllm_kwargs):
         """Load vLLM model with proper error handling and cleanup."""
+        if not VLLM_AVAILABLE:
+            raise RuntimeError(
+                "vLLM is not installed. Install `vllm` to use local models configured with use_vllm=true."
+            )
         with self._model_lock:
             if self.vllm_model_name == model_name and self.vllm_model is not None:
                 return
@@ -529,4 +559,3 @@ class Generation:
         List all available models by provider.
         """
         raise NotImplementedError("This class supports almost all models via LiteLLM. You just need to set the model name in models.yaml and credentials in credentials.yaml.")
-

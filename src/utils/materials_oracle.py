@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from pymatgen.core.structure import Structure
 from ..core.oracle import Oracle
 from .stability_calculator import StabilityCalculator, StabilityResult
+from .path_utils import resolve_project_path
 
 
 @dataclass
@@ -37,10 +38,11 @@ class MaterialsOracle(Oracle):
         
         self.opt_goal = opt_goal
         self.mlip = mlip
+        resolved_ppd_path = resolve_project_path(ppd_path)
         
         self.stability_calculator = StabilityCalculator(
             mlip=mlip,
-            ppd_path=ppd_path,
+            ppd_path=str(resolved_ppd_path),
             device=device
         )
         
@@ -310,4 +312,3 @@ class MaterialsOracle(Oracle):
                 results[metric].append(score)
         
         return results
-

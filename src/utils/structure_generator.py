@@ -22,7 +22,12 @@ from pymatgen.core.lattice import Lattice
 
 from ..core.generation import Generation
 from ..core.prompt import Prompt
-from .config import PROMPT_PATTERN_CSG, PROMPT_PATTERN_CSG_ZEROSHOT, PROMPT_PATTERN_CSP
+from .config import (
+    PROMPT_PATTERN_CSG,
+    PROMPT_PATTERN_CSG_ZEROSHOT,
+    PROMPT_PATTERN_CSP,
+    PROMPT_PATTERN_CSP_ZEROSHOT,
+)
 
 
 class StructureGenerator:
@@ -110,20 +115,43 @@ class StructureGenerator:
                 "rep_size": 5  # Will be updated per call
             }
         )
+
+        self.csp_zeroshot_prompt = Prompt(
+            custom_template=PROMPT_PATTERN_CSP_ZEROSHOT,
+            default_vars={
+                "fmt": self.fmt,
+                "compound": getattr(self.args, 'compound', 'Unknown'),
+            }
+        )
     
-    def generate(self, parent_structures: List[Structure], num_offspring: int = 5) -> List[Structure]:
-        """Generate new structures based on parent structures"""
-        
+    def build_instructions(
+        self,
+        parent_structures: List[Structure],
+        num_offspring: int = 5,
+    ) -> List[str]:
+        """Build generation instructions without executing them."""
         if not parent_structures or len(parent_structures) == 0:
-            zeroshot_instruction = self.csg_zeroshot_prompt.build()
-            instructions = [zeroshot_instruction] * self.args.population_size
-        else:
-            input_groups = self._group_structures(parent_structures)
-            instructions = self._prepare_instructions_with_prompt(input_groups, num_offspring)
-        
+            if self.task == "csp":
+                zeroshot_instruction = self.csp_zeroshot_prompt.build()
+            else:
+                zeroshot_instruction = self.csg_zeroshot_prompt.build()
+            return [zeroshot_instruction] * self.args.population_size
+
+        input_groups = self._group_structures(parent_structures)
+        return self._prepare_instructions_with_prompt(input_groups, num_offspring)
+
+    def generate_from_instructions(self, instructions: List[str]) -> List[Structure]:
+        """Generate structures from caller-provided prompt instructions."""
+        if not instructions:
+            self._last_token_usage = []
+            self._last_generation_errors = []
+            self._last_generation_records = []
+            return []
+
         responses = []
         token_usage_list = []
-        
+        generation_errors = []
+
         for i, instruction in enumerate(instructions):
             try:
                 result = self.generator.generate(
@@ -133,7 +161,7 @@ class StructureGenerator:
                 )
                 response_text = result.get("text", "") if isinstance(result, dict) else str(result)
                 responses.append(response_text)
-                
+
                 if isinstance(result, dict) and "usage" in result:
                     usage = result["usage"]
                     if usage is not None:
@@ -158,7 +186,8 @@ class StructureGenerator:
                         "output_tokens": estimated_output,
                         "total_tokens": estimated_input + estimated_output
                     })
-                
+                generation_errors.append(None)
+
             except Exception as e:
                 print(f"Generation error for instruction {i+1}: {e}")
                 if i == 0:  # Show full error for first failure
@@ -173,12 +202,39 @@ class StructureGenerator:
                     "output_tokens": 0,
                     "total_tokens": 0
                 })
-        
+                generation_errors.append(str(e))
+
         self._last_token_usage = token_usage_list
-        
-        structures = self._parse_structures_from_responses(responses)
-        
+        self._last_generation_errors = generation_errors
+
+        if responses and all(not response for response in responses) and any(generation_errors):
+            first_error = next(
+                (error for error in generation_errors if error),
+                "unknown generation failure",
+            )
+            raise RuntimeError(
+                f"All {len(instructions)} generation calls failed. First error: {first_error}"
+            )
+
+        structures, generation_records = self._parse_responses_with_metadata(
+            instructions=instructions,
+            responses=responses,
+            token_usage_list=token_usage_list,
+        )
+        for generation_record, generation_error in zip(generation_records, generation_errors):
+            generation_record["error"] = generation_error
+        self._last_generation_records = generation_records
+
         return structures
+
+    def generate(self, parent_structures: List[Structure], num_offspring: int = 5) -> List[Structure]:
+        """Generate new structures based on parent structures"""
+        instructions = self.build_instructions(parent_structures, num_offspring)
+        return self.generate_from_instructions(instructions)
+
+    def structure_to_string(self, structure: Structure) -> str:
+        """Public wrapper for serializing a structure in the configured format."""
+        return self._structure_to_string(structure)
     
     def _group_structures(self, structures: List[Structure]) -> List[List[Structure]]:
         """Group structures for context-aware generation"""
@@ -293,18 +349,74 @@ class StructureGenerator:
             structures.extend(response_structures)
         
         return structures
+
+    def _parse_responses_with_metadata(
+        self,
+        instructions: List[str],
+        responses: List[str],
+        token_usage_list: List[Dict[str, int]],
+    ) -> tuple[List[Structure], List[Dict[str, Any]]]:
+        """Parse responses while preserving prompt/response and child-level metadata."""
+        structures = []
+        generation_records = []
+
+        for instruction_index, (instruction, response, token_usage) in enumerate(
+            zip(instructions, responses, token_usage_list)
+        ):
+            parsed_children = []
+            parsed_records = self._parse_single_response_with_metadata(response)
+
+            for local_child_index, parsed_record in enumerate(parsed_records):
+                structure = parsed_record.get("structure")
+                if structure is None:
+                    continue
+
+                global_child_index = len(structures)
+                structures.append(structure)
+                parsed_children.append(
+                    {
+                        "global_child_index": global_child_index,
+                        "local_child_index": local_child_index,
+                        "match_index": parsed_record.get("match_index"),
+                        "raw_structure_text": parsed_record.get("raw_structure_text", ""),
+                        "normalized_structure_text": parsed_record.get("normalized_structure_text", ""),
+                        "structure": structure,
+                    }
+                )
+
+            generation_records.append(
+                {
+                    "instruction_index": instruction_index,
+                    "instruction": instruction,
+                    "response": response,
+                    "token_usage": token_usage,
+                    "parsed_children": parsed_children,
+                    "parsed_children_count": len(parsed_children),
+                }
+            )
+
+        return structures, generation_records
     
     def _parse_single_response(self, response: str) -> List[Structure]:
         """Parse structures from a single response - simple approach looking for format pattern"""
+        return [
+            record["structure"]
+            for record in self._parse_single_response_with_metadata(response)
+            if record.get("structure") is not None
+        ]
+
+    def _parse_single_response_with_metadata(self, response: str) -> List[Dict[str, Any]]:
+        """Parse structures from a single response with raw/normalized text metadata."""
         structures = []
         
         import re
         pattern = rf'"{self.fmt}"\s*:\s*"([^"]*(?:\\.[^"]*)*?)(?:"|$|(?=\s*}}))' 
         matches = re.finditer(pattern, response, re.IGNORECASE | re.DOTALL)
         
-        for match in matches:
+        for match_index, match in enumerate(matches):
+            raw_structure_text = match.group(1)
             try:
-                structure_content = match.group(1)
+                structure_content = raw_structure_text
                 
                 structure_content = structure_content.replace('\\\\n', '\n')
                 structure_content = structure_content.replace('\\n', '\n')
@@ -317,7 +429,14 @@ class StructureGenerator:
                 
                 structure = Structure.from_str(structure_content, fmt=self.fmt)
                 if self._validate_structure(structure):
-                    structures.append(structure)
+                    structures.append(
+                        {
+                            "match_index": match_index,
+                            "raw_structure_text": raw_structure_text,
+                            "normalized_structure_text": structure_content,
+                            "structure": structure,
+                        }
+                    )
                     
             except Exception as e:
                 continue
