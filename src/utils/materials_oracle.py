@@ -1,5 +1,7 @@
 """Materials Oracle for evaluating crystal structures using SDE-harness framework"""
 
+from pathlib import Path
+
 import numpy as np
 from typing import List, Dict, Any, Optional
 from dataclasses import dataclass
@@ -31,19 +33,32 @@ class MaterialsOracle(Oracle):
     Extends SDE-Harness Oracle with materials-specific evaluation metrics.
     """
     
-    def __init__(self, opt_goal: str = "e_hull_distance", mlip: str = "chgnet", 
-                 ppd_path: str = "data/2023-02-07-ppd-mp.pkl.gz", device: str = "cuda"):
+    def __init__(self, opt_goal: str = "e_hull_distance", mlip: str = "mattersim", 
+                 ppd_path: str = "data/2023-02-07-ppd-mp.pkl.gz", device: str = "cuda:0",
+                 mlip_load_path: Optional[str] = None):
         
         super().__init__()
         
         self.opt_goal = opt_goal
         self.mlip = mlip
+        self.mlip_load_path = mlip_load_path
         resolved_ppd_path = resolve_project_path(ppd_path)
+
+        resolved_mlip_load_path = None
+        if mlip_load_path:
+            mlip_path = Path(mlip_load_path)
+            repo_candidate = Path(__file__).resolve().parents[2] / mlip_path
+            cwd_candidate = Path.cwd() / mlip_path
+            if mlip_path.is_absolute() or repo_candidate.exists() or cwd_candidate.exists():
+                resolved_mlip_load_path = str(resolve_project_path(mlip_load_path))
+            else:
+                resolved_mlip_load_path = mlip_load_path
         
         self.stability_calculator = StabilityCalculator(
             mlip=mlip,
             ppd_path=str(resolved_ppd_path),
-            device=device
+            device=device,
+            mlip_load_path=resolved_mlip_load_path,
         )
         
         self._register_materials_metrics()

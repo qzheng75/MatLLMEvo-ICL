@@ -11,8 +11,9 @@ config/models.yaml
 data/
 analysis/
 visualization/
-logs/
+logs*/
 results/
 artifacts/
 prompts/
 *.pdf
+mattersim/

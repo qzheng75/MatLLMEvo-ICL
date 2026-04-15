@@ -30,7 +30,10 @@ class MatLLMSearchCSG:
         
         self.oracle = MaterialsOracle(
             opt_goal=self.args.opt_goal,
-            mlip="chgnet" if self.args.opt_goal == "e_hull_distance" else "orb-v3"
+            mlip=getattr(self.args, "mlip", "mattersim"),
+            ppd_path=getattr(self.args, "ppd_path", "data/2023-02-07-ppd-mp.pkl.gz"),
+            device=getattr(self.args, "device", "cuda:0"),
+            mlip_load_path=getattr(self.args, "mlip_load_path", None),
         )
     
     def run(self, **kwargs) -> Dict[str, Any]:

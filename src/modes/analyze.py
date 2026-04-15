@@ -128,9 +128,10 @@ def run_analyze(args) -> Dict[str, Any]:
     
     # Initialize evaluator
     evaluator = StructureEvaluator(
-        mlip=getattr(args, 'mlip', 'chgnet'),
+        mlip=getattr(args, 'mlip', 'mattersim'),
         ppd_path=getattr(args, 'ppd_path', 'data/2023-02-07-ppd-mp.pkl.gz'),
-        device=getattr(args, 'device', 'cuda')
+        device=getattr(args, 'device', 'cuda:0'),
+        mlip_load_path=getattr(args, 'mlip_load_path', None),
     )
     
     # Load novelty reference structures

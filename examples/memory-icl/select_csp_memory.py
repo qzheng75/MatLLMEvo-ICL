@@ -30,6 +30,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--top-k", type=int, default=3)
     parser.add_argument("--worst-k", type=int, default=3)
     parser.add_argument("--structure-stage", choices=["post_relax", "pre_relax", "best_available"], default="best_available")
+    parser.add_argument("--hard-negative-min-gap", type=float, default=0.03)
     return parser
 
 
@@ -47,6 +48,7 @@ def main() -> None:
         top_k=args.top_k,
         worst_k=args.worst_k,
         structure_stage=args.structure_stage,
+        hard_negative_min_gap=args.hard_negative_min_gap,
     )
     write_memory_bundle(bundle, str(output_path))
 

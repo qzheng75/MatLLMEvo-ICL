@@ -42,20 +42,27 @@ class StructureEvaluator:
     """Comprehensive evaluator for crystal structures"""
     
     def __init__(self, 
-                 mlip: str = "chgnet",
+                 mlip: str = "mattersim",
                  ppd_path: str = "data/2023-02-07-ppd-mp.pkl.gz",
-                 device: str = "cuda",
-                 training_structures: Optional[List[Structure]] = None):
+                 device: str = "cuda:0",
+                 training_structures: Optional[List[Structure]] = None,
+                 mlip_load_path: Optional[str] = None):
         """
         Initialize structure evaluator.
         
         Args:
-            mlip: Machine learning interatomic potential to use
+            mlip: Machine learning interatomic potential backend to use
             ppd_path: Path to patched phase diagram for E-hull calculation
-            device: Device for computation ('cuda' or 'cpu')
+            device: Device string for computation (for example 'cuda:0' or 'cpu')
             training_structures: List of training structures for novelty calculation
+            mlip_load_path: Optional checkpoint path/name for the MLIP backend
         """
-        self.oracle = MaterialsOracle(mlip=mlip, ppd_path=ppd_path, device=device)
+        self.oracle = MaterialsOracle(
+            mlip=mlip,
+            ppd_path=ppd_path,
+            device=device,
+            mlip_load_path=mlip_load_path,
+        )
         self.matcher = StructureMatcher()
         self.training_structures = training_structures or []
         
@@ -1003,13 +1010,14 @@ Examples:
                        help='Structure format (default: auto-detect)')
     parser.add_argument('--training-data', type=str, default=None,
                        help='File containing training structures for novelty calculation')
-    parser.add_argument('--mlip', type=str, default='chgnet',
-                       help='Machine learning interatomic potential (default: chgnet)')
+    parser.add_argument('--mlip', type=str, default='mattersim', choices=['chgnet', 'mattersim', 'orb-v3'],
+                       help='Machine learning interatomic potential backend (default: mattersim)')
+    parser.add_argument('--mlip-load-path', type=str, default=None,
+                       help='Optional checkpoint path/name passed to the MLIP backend')
     parser.add_argument('--ppd-path', type=str, default='data/2023-02-07-ppd-mp.pkl.gz',
                        help='Path to patched phase diagram file')
-    parser.add_argument('--device', type=str, default='cuda',
-                       choices=['cuda', 'cpu'],
-                       help='Device for computation (default: cuda)')
+    parser.add_argument('--device', type=str, default='cuda:0',
+                       help='Device for computation (default: cuda:0)')
     parser.add_argument('--no-stability', action='store_true',
                        help='Skip stability calculation for faster evaluation')
     
@@ -1020,7 +1028,8 @@ Examples:
     evaluator = StructureEvaluator(
         mlip=args.mlip,
         ppd_path=args.ppd_path,
-        device=args.device
+        device=args.device,
+        mlip_load_path=args.mlip_load_path,
     )
     
     structures = evaluator.load_structures_from_file(args.input, fmt=args.format)

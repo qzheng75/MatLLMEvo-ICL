@@ -5,6 +5,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import pandas as pd
+from pymatgen.analysis.structure_matcher import StructureMatcher
 from pymatgen.core.composition import Composition
 from pymatgen.core.structure import Structure
 
@@ -100,15 +101,49 @@ def _as_list(value: Any) -> List[Any]:
 
 def _normalize_structure_text(text: str) -> str:
     normalized = (text or "").strip()
-    normalized = normalized.replace("\\n", "\n").replace("\n", "\n")
+    normalized = normalized.replace("\\n", "\n")
     return "\n".join(line.rstrip() for line in normalized.splitlines()).strip()
 
 
-def _choose_structure_text(record: Dict[str, Any], structure_stage: str) -> Tuple[str, str]:
+def _structure_from_serialized(serialized: Any, fallback_text: str = "") -> Optional[Structure]:
+    if serialized:
+        try:
+            if isinstance(serialized, str):
+                payload = json.loads(serialized)
+            else:
+                payload = serialized
+            if isinstance(payload, dict):
+                return Structure.from_dict(payload)
+        except Exception:
+            pass
+
+    fallback_text = _normalize_structure_text(fallback_text)
+    if fallback_text:
+        for fmt in ["poscar", "cif"]:
+            try:
+                return Structure.from_str(fallback_text, fmt=fmt)
+            except Exception:
+                continue
+    return None
+
+
+def _choose_structure_payload(
+    record: Dict[str, Any],
+    structure_stage: str,
+) -> Tuple[str, str, str, Optional[Structure]]:
     stage_order = {
-        "post_relax": ["post_relax_structure_text", "pre_relax_structure_text"],
-        "pre_relax": ["pre_relax_structure_text", "post_relax_structure_text"],
-        "best_available": ["post_relax_structure_text", "pre_relax_structure_text"],
+        "post_relax": [
+            ("post_relax_structure_text", "post_relax_structure_json"),
+            ("pre_relax_structure_text", "pre_relax_structure_json"),
+        ],
+        "pre_relax": [
+            ("pre_relax_structure_text", "pre_relax_structure_json"),
+            ("post_relax_structure_text", "post_relax_structure_json"),
+        ],
+        "best_available": [
+            ("post_relax_structure_text", "post_relax_structure_json"),
+            ("pre_relax_structure_text", "pre_relax_structure_json"),
+        ],
     }
     if structure_stage not in stage_order:
         raise ValueError(
@@ -116,21 +151,199 @@ def _choose_structure_text(record: Dict[str, Any], structure_stage: str) -> Tupl
             "Choose from post_relax, pre_relax, best_available."
         )
 
-    for key in stage_order[structure_stage]:
-        text = _normalize_structure_text(record.get(key, ""))
-        if text:
-            if key.startswith("post_relax"):
-                return text, "post_relax"
-            return text, "pre_relax"
-    return "", structure_stage
+    for text_key, json_key in stage_order[structure_stage]:
+        text = _normalize_structure_text(record.get(text_key, ""))
+        serialized_json = record.get(json_key, "")
+        structure = _structure_from_serialized(serialized_json, fallback_text=text)
+        if text or structure is not None:
+            chosen_stage = "post_relax" if text_key.startswith("post_relax") else "pre_relax"
+            if isinstance(serialized_json, dict):
+                serialized_json = json.dumps(serialized_json)
+            elif serialized_json is None:
+                serialized_json = ""
+            return text, str(serialized_json), chosen_stage, structure
+
+    return "", "", structure_stage, None
+
+
+def _positive_sort_key(record: Dict[str, Any]) -> Tuple[int, float, int, int]:
+    return (
+        0 if _as_bool(record.get("selected_for_next_population")) else 1,
+        record["_objective"],
+        record["_population_rank"] if record["_population_rank"] is not None else 10**9,
+        _as_int(record.get("iteration")) or 10**9,
+    )
+
+
+def _negative_sort_key(record: Dict[str, Any], target_objective: float) -> Tuple[int, float, float, int]:
+    return (
+        0 if not _as_bool(record.get("selected_for_next_population")) else 1,
+        max(record["_objective"] - target_objective, 0.0),
+        record["_objective"],
+        _as_int(record.get("iteration")) or 10**9,
+    )
+
+
+def _build_candidate(record: Dict[str, Any], structure_stage: str) -> Optional[Dict[str, Any]]:
+    if not _as_bool(record.get("evaluated")):
+        return None
+    if not _as_bool(record.get("valid")):
+        return None
+    if not _as_bool(record.get("passes_target_filter")):
+        return None
+
+    objective = _as_float(record.get("objective"))
+    e_hull_distance = _as_float(record.get("e_hull_distance"))
+    if objective is None or e_hull_distance is None:
+        return None
+
+    chosen_text, chosen_json, chosen_stage, chosen_structure = _choose_structure_payload(record, structure_stage)
+    if chosen_structure is None:
+        return None
+
+    enriched = dict(record)
+    enriched["_objective"] = objective
+    enriched["_e_hull_distance"] = e_hull_distance
+    enriched["_population_rank"] = _as_int(record.get("population_rank"))
+    enriched["_chosen_structure_text"] = chosen_text
+    enriched["_chosen_structure_json"] = chosen_json
+    enriched["_chosen_structure_stage"] = chosen_stage
+    enriched["_chosen_structure_obj"] = chosen_structure
+    enriched["_pre_relax_structure_obj"] = _structure_from_serialized(
+        record.get("pre_relax_structure_json"),
+        fallback_text=record.get("pre_relax_structure_text", ""),
+    )
+    enriched["_post_relax_structure_obj"] = _structure_from_serialized(
+        record.get("post_relax_structure_json"),
+        fallback_text=record.get("post_relax_structure_text", ""),
+    )
+    return enriched
+
+
+def _select_diverse_positive_families(
+    candidates: Sequence[Dict[str, Any]],
+    top_k: int,
+    matcher: StructureMatcher,
+) -> Tuple[List[Dict[str, Any]], set[int]]:
+    sorted_candidates = sorted(candidates, key=_positive_sort_key)
+    pool_size = min(len(sorted_candidates), max(200, top_k * 50))
+    selected_families: List[Dict[str, Any]] = []
+    used_ids: set[int] = set()
+    seen_text = set()
+
+    def try_add_candidate(candidate: Dict[str, Any]) -> bool:
+        structure_id = _as_int(candidate.get("structure_id"))
+        if structure_id in used_ids:
+            return False
+        dedupe_key = candidate.get("_chosen_structure_text", "") or candidate.get("_chosen_structure_json", "")
+        if dedupe_key and dedupe_key in seen_text:
+            return False
+        for family in selected_families:
+            try:
+                if matcher.fit(candidate["_chosen_structure_obj"], family["representative_structure"]):
+                    return False
+            except Exception:
+                continue
+        family_id = len(selected_families)
+        selected_families.append({
+            "family_id": family_id,
+            "representative_structure": candidate["_chosen_structure_obj"],
+            "best_member": candidate,
+        })
+        if structure_id is not None:
+            used_ids.add(structure_id)
+        if dedupe_key:
+            seen_text.add(dedupe_key)
+        return True
+
+    for candidate in sorted_candidates[:pool_size]:
+        if len(selected_families) >= top_k:
+            break
+        try_add_candidate(candidate)
+
+    for candidate in sorted_candidates[pool_size:]:
+        if len(selected_families) >= top_k:
+            break
+        try_add_candidate(candidate)
+
+    return selected_families, used_ids
+
+
+def _collect_family_members(
+    candidates: Sequence[Dict[str, Any]],
+    family: Dict[str, Any],
+    matcher: StructureMatcher,
+) -> List[Dict[str, Any]]:
+    members: List[Dict[str, Any]] = []
+    representative = family["representative_structure"]
+    for candidate in candidates:
+        try:
+            if matcher.fit(candidate["_chosen_structure_obj"], representative):
+                members.append(candidate)
+        except Exception:
+            continue
+    members.sort(key=_positive_sort_key)
+    return members
+
+
+def _build_selected_family_summaries(
+    candidates: Sequence[Dict[str, Any]],
+    selected_families: Sequence[Dict[str, Any]],
+    matcher: StructureMatcher,
+) -> List[Dict[str, Any]]:
+    families: List[Dict[str, Any]] = []
+    for family in selected_families:
+        members = _collect_family_members(candidates, family, matcher)
+        best_member = members[0] if members else family["best_member"]
+        families.append({
+            "family_id": family["family_id"],
+            "representative_structure": family["representative_structure"],
+            "best_member": best_member,
+            "members": members,
+            "size": len(members),
+            "best_objective": best_member["_objective"],
+            "best_e_hull_distance": best_member["_e_hull_distance"],
+        })
+    return families
+
+
+def _pick_same_family_hard_negative(
+    family: Dict[str, Any],
+    positive_entry: Dict[str, Any],
+    used_ids: set[int],
+    min_objective_gap: float,
+) -> Optional[Dict[str, Any]]:
+    target_objective = positive_entry["objective"]
+    candidates = []
+    for member in family["members"]:
+        structure_id = _as_int(member.get("structure_id"))
+        if structure_id in used_ids:
+            continue
+        if member["_objective"] <= target_objective + min_objective_gap:
+            continue
+        candidates.append(member)
+
+    if not candidates:
+        for member in family["members"]:
+            structure_id = _as_int(member.get("structure_id"))
+            if structure_id in used_ids:
+                continue
+            if member["_objective"] > target_objective:
+                candidates.append(member)
+
+    if not candidates:
+        return None
+
+    candidates.sort(key=lambda record: _negative_sort_key(record, target_objective))
+    return candidates[0]
 
 
 def _build_memory_entry(
     record: Dict[str, Any],
     label: str,
     rank: int,
-    chosen_structure_text: str,
-    chosen_structure_stage: str,
+    family: Dict[str, Any],
+    paired_positive: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     objective = _as_float(record.get("objective"))
     e_hull_distance = _as_float(record.get("e_hull_distance"))
@@ -139,19 +352,39 @@ def _build_memory_entry(
     iteration = _as_int(record.get("iteration"))
     selected = _as_bool(record.get("selected_for_next_population"))
 
+    role = "diverse_family_anchor" if label == "positive" else "hard_negative"
     if label == "positive":
         summary = (
-            f"Low-energy survivor from iteration {iteration} with objective "
-            f"{objective:.6f} eV/atom and e_hull {e_hull_distance:.6f} eV/atom."
+            f"Low-energy family anchor from family F{family['family_id']} with objective "
+            f"{objective:.6f} eV/atom after relaxation."
         )
+        objective_gap = None
+        paired_positive_id = None
     else:
-        summary = (
-            f"Rejected high-energy example from iteration {iteration} with objective "
-            f"{objective:.6f} eV/atom and e_hull {e_hull_distance:.6f} eV/atom."
-        )
+        gap = None
+        paired_positive_id = None
+        if paired_positive is not None and paired_positive.get("objective") is not None:
+            gap = objective - paired_positive["objective"]
+            paired_positive_id = paired_positive.get("structure_id")
+        objective_gap = gap
+        if gap is None:
+            summary = (
+                f"Structurally plausible but higher-energy rejection from family F{family['family_id']} "
+                f"with objective {objective:.6f} eV/atom."
+            )
+        else:
+            summary = (
+                f"Hard negative from family F{family['family_id']}; objective is worse than the paired "
+                f"positive by {gap:.6f} eV/atom."
+            )
+
+    chosen_structure_text = record.get("_chosen_structure_text", "")
+    chosen_structure_json = record.get("_chosen_structure_json", "")
+    chosen_structure_stage = record.get("_chosen_structure_stage", "best_available")
 
     return {
         "memory_label": label,
+        "memory_role": role,
         "memory_rank": rank,
         "structure_id": _as_int(record.get("structure_id")),
         "iteration": iteration,
@@ -172,11 +405,57 @@ def _build_memory_entry(
         "matches_exact_composition": _as_bool(record.get("matches_exact_composition")),
         "matches_unit_cell_pattern": _as_bool(record.get("matches_unit_cell_pattern")),
         "pre_relax_structure_text": _normalize_structure_text(record.get("pre_relax_structure_text", "")),
+        "pre_relax_structure_json": record.get("pre_relax_structure_json", ""),
         "post_relax_structure_text": _normalize_structure_text(record.get("post_relax_structure_text", "")),
+        "post_relax_structure_json": record.get("post_relax_structure_json", ""),
         "chosen_structure_stage": chosen_structure_stage,
         "chosen_structure_text": chosen_structure_text,
+        "chosen_structure_json": chosen_structure_json,
+        "family_id": family["family_id"],
+        "family_size": family["size"],
+        "family_best_objective": family["best_objective"],
+        "family_best_e_hull_distance": family["best_e_hull_distance"],
+        "paired_positive_structure_id": paired_positive_id,
+        "objective_gap_vs_paired_positive": objective_gap,
         "summary": summary,
     }
+
+
+def _build_trajectory_lessons(
+    positives: Sequence[Dict[str, Any]],
+    negatives: Sequence[Dict[str, Any]],
+    max_lessons: int = 3,
+) -> List[Dict[str, Any]]:
+    negatives_by_family = {entry["family_id"]: entry for entry in negatives}
+    lessons: List[Dict[str, Any]] = []
+
+    for positive in positives:
+        if len(lessons) >= max_lessons:
+            break
+        negative = negatives_by_family.get(positive["family_id"])
+        summary = (
+            f"Family F{positive['family_id']} contains a low-energy basin with relaxed objective "
+            f"{positive['objective']:.6f} eV/atom."
+        )
+        if negative is not None and negative.get("objective") is not None:
+            gap = negative["objective"] - positive["objective"]
+            summary += (
+                f" A structurally related hard negative in the same family is worse by {gap:.6f} eV/atom; "
+                "use the contrast to infer which distortions survive relaxation well."
+            )
+        else:
+            summary += " Use the pre-relax to post-relax change to infer which distortions survive relaxation well."
+
+        lessons.append({
+            "lesson_rank": len(lessons) + 1,
+            "family_id": positive["family_id"],
+            "family_size": positive["family_size"],
+            "summary": summary,
+            "positive": positive,
+            "negative": negative,
+        })
+
+    return lessons
 
 
 def build_memory_bundle(
@@ -185,109 +464,102 @@ def build_memory_bundle(
     top_k: int = 3,
     worst_k: int = 3,
     structure_stage: str = "best_available",
+    hard_negative_min_gap: float = 0.03,
 ) -> Dict[str, Any]:
-    """Select top-k and worst-k children from a CSP trajectory."""
+    """Select diverse positive anchors, hard negatives, and short trajectory lessons."""
     records = load_trajectory_records(trajectory_path)
-    evaluated_candidates = []
+    candidates = []
 
     for record in records:
-        if not _as_bool(record.get("evaluated")):
-            continue
-        if not _as_bool(record.get("valid")):
-            continue
-        if not _as_bool(record.get("passes_target_filter")):
-            continue
-        objective = _as_float(record.get("objective"))
-        e_hull_distance = _as_float(record.get("e_hull_distance"))
-        if objective is None or e_hull_distance is None:
-            continue
-        chosen_structure_text, chosen_stage = _choose_structure_text(record, structure_stage)
-        if not chosen_structure_text:
-            continue
+        candidate = _build_candidate(record, structure_stage=structure_stage)
+        if candidate is not None:
+            candidates.append(candidate)
 
-        enriched = dict(record)
-        enriched["_objective"] = objective
-        enriched["_e_hull_distance"] = e_hull_distance
-        enriched["_chosen_structure_text"] = chosen_structure_text
-        enriched["_chosen_structure_stage"] = chosen_stage
-        enriched["_population_rank"] = _as_int(record.get("population_rank"))
-        evaluated_candidates.append(enriched)
-
-    if not evaluated_candidates:
+    if not candidates:
         raise RuntimeError(
-            "No evaluated, valid, target-matching trajectory records with structure text were found."
+            "No evaluated, valid, target-matching trajectory records with structure payloads were found."
         )
 
-    selected_ids = set()
+    matcher = StructureMatcher(primitive_cell=False, scale=True, attempt_supercell=False)
+    selected_family_reps, used_ids = _select_diverse_positive_families(candidates=candidates, top_k=top_k, matcher=matcher)
+    families = _build_selected_family_summaries(candidates=candidates, selected_families=selected_family_reps, matcher=matcher)
 
-    positive_candidates = sorted(
-        evaluated_candidates,
-        key=lambda rec: (
-            0 if _as_bool(rec.get("selected_for_next_population")) else 1,
-            rec["_objective"],
-            rec["_population_rank"] if rec["_population_rank"] is not None else 10**9,
-            -(_as_int(rec.get("iteration")) or 0),
-        ),
-    )
-    negative_candidates = sorted(
-        evaluated_candidates,
-        key=lambda rec: (
-            0 if not _as_bool(rec.get("selected_for_next_population")) else 1,
-            -rec["_objective"],
-            _as_int(rec.get("iteration")) or 0,
-        ),
-    )
+    positives: List[Dict[str, Any]] = []
+    positive_by_family: Dict[int, Dict[str, Any]] = {}
+    for family in families:
+        entry = _build_memory_entry(
+            record=family["best_member"],
+            label="positive",
+            rank=len(positives) + 1,
+            family=family,
+        )
+        positives.append(entry)
+        positive_by_family[family["family_id"]] = entry
+        if entry["structure_id"] is not None:
+            used_ids.add(entry["structure_id"])
 
-    def take_examples(candidates: Sequence[Dict[str, Any]], label: str, k: int) -> List[Dict[str, Any]]:
-        examples: List[Dict[str, Any]] = []
-        seen_structure_texts = set()
+    negatives: List[Dict[str, Any]] = []
+    for family in families:
+        if len(negatives) >= worst_k:
+            break
+        positive_entry = positive_by_family[family["family_id"]]
+        candidate = _pick_same_family_hard_negative(
+            family=family,
+            positive_entry=positive_entry,
+            used_ids=used_ids,
+            min_objective_gap=hard_negative_min_gap,
+        )
+        if candidate is None:
+            continue
+        entry = _build_memory_entry(
+            record=candidate,
+            label="negative",
+            rank=len(negatives) + 1,
+            family=family,
+            paired_positive=positive_entry,
+        )
+        negatives.append(entry)
+        if entry["structure_id"] is not None:
+            used_ids.add(entry["structure_id"])
 
-        for candidate in candidates:
-            if len(examples) >= k:
-                break
-            structure_id = _as_int(candidate.get("structure_id"))
-            if structure_id in selected_ids:
-                continue
+    lessons = _build_trajectory_lessons(positives=positives, negatives=negatives, max_lessons=min(3, len(positives)))
+    objective_series = pd.Series([record["_objective"] for record in candidates])
+    family_summary = []
+    for family in families:
+        best_member = family["best_member"]
+        family_summary.append({
+            "family_id": family["family_id"],
+            "size": family["size"],
+            "best_objective": family["best_objective"],
+            "best_e_hull_distance": family["best_e_hull_distance"],
+            "best_structure_id": _as_int(best_member.get("structure_id")),
+            "best_iteration": _as_int(best_member.get("iteration")),
+            "best_reduced_formula": best_member.get("reduced_formula", ""),
+        })
 
-            dedupe_key = _normalize_structure_text(candidate["_chosen_structure_text"])
-            if dedupe_key in seen_structure_texts:
-                continue
-
-            examples.append(
-                _build_memory_entry(
-                    record=candidate,
-                    label=label,
-                    rank=len(examples) + 1,
-                    chosen_structure_text=candidate["_chosen_structure_text"],
-                    chosen_structure_stage=candidate["_chosen_structure_stage"],
-                )
-            )
-            selected_ids.add(structure_id)
-            seen_structure_texts.add(dedupe_key)
-
-        return examples
-
-    top_examples = take_examples(positive_candidates, "positive", top_k)
-    worst_examples = take_examples(negative_candidates, "negative", worst_k)
-
-    objective_series = pd.Series([record["_objective"] for record in evaluated_candidates])
     return {
         "compound": compound,
         "source_trajectory_dir": str(resolve_trajectory_dir(trajectory_path)),
         "structure_stage": structure_stage,
         "requested_top_k": top_k,
         "requested_worst_k": worst_k,
-        "selected_top_k": len(top_examples),
-        "selected_worst_k": len(worst_examples),
+        "selected_top_k": len(positives),
+        "selected_worst_k": len(negatives),
+        "selected_lesson_k": len(lessons),
+        "hard_negative_min_gap": hard_negative_min_gap,
         "selection_summary": {
             "num_records_total": len(records),
-            "num_records_eligible": len(evaluated_candidates),
+            "num_records_eligible": len(candidates),
+            "num_families": len(families),
+            "candidate_pool_size_for_family_selection": min(len(candidates), max(200, top_k * 50)),
             "best_objective": float(objective_series.min()),
             "median_objective": float(objective_series.median()),
             "worst_objective": float(objective_series.max()),
         },
-        "top_examples": top_examples,
-        "worst_examples": worst_examples,
+        "family_summary": family_summary,
+        "top_examples": positives,
+        "worst_examples": negatives,
+        "trajectory_lessons": lessons,
     }
 
 
@@ -304,7 +576,10 @@ def write_memory_bundle(bundle: Dict[str, Any], output_dir: str) -> None:
         for example in bundle.get(key, []):
             flat_rows.append({
                 "memory_label": example["memory_label"],
+                "memory_role": example.get("memory_role", ""),
                 "memory_rank": example["memory_rank"],
+                "family_id": example["family_id"],
+                "family_size": example.get("family_size"),
                 "structure_id": example["structure_id"],
                 "iteration": example["iteration"],
                 "objective": example["objective"],
@@ -313,22 +588,45 @@ def write_memory_bundle(bundle: Dict[str, Any], output_dir: str) -> None:
                 "population_rank": example["population_rank"],
                 "parent_formulas": json.dumps(example["parent_formulas"]),
                 "chosen_structure_stage": example["chosen_structure_stage"],
+                "objective_gap_vs_paired_positive": example.get("objective_gap_vs_paired_positive"),
                 "summary": example["summary"],
             })
     pd.DataFrame(flat_rows).to_csv(output_path / "memory_examples.csv", index=False)
 
+    lesson_rows = []
+    for lesson in bundle.get("trajectory_lessons", []):
+        lesson_rows.append({
+            "lesson_rank": lesson["lesson_rank"],
+            "family_id": lesson["family_id"],
+            "family_size": lesson["family_size"],
+            "positive_structure_id": lesson["positive"].get("structure_id"),
+            "positive_objective": lesson["positive"].get("objective"),
+            "negative_structure_id": lesson.get("negative", {}).get("structure_id") if lesson.get("negative") else None,
+            "negative_objective": lesson.get("negative", {}).get("objective") if lesson.get("negative") else None,
+            "summary": lesson["summary"],
+        })
+    pd.DataFrame(lesson_rows).to_csv(output_path / "trajectory_lessons.csv", index=False)
+
 
 def _render_memory_example(example: Dict[str, Any], fmt: str, include_pre_relax: bool) -> str:
     lines = [
-        f"[{example['memory_label'].upper()} {example['memory_rank']}]",
+        f"[{example['memory_label'].upper()} {example['memory_rank']} | FAMILY F{example['family_id']}]",
+        f"Role: {example.get('memory_role', example['memory_label'])}",
         f"Iteration: {example['iteration']}",
         f"Objective: {example['objective']:.6f} eV/atom",
         f"E-hull distance: {example['e_hull_distance']:.6f} eV/atom",
+        f"Family size: {example.get('family_size', 'n/a')}",
+        f"Family best objective: {example.get('family_best_objective', float('nan')):.6f} eV/atom",
         f"Selection outcome: {'selected' if example['selected_for_next_population'] else 'rejected'}",
         f"Population rank after merge: {example['population_rank'] if example['population_rank'] is not None else 'n/a'}",
         f"Parent formulas: {', '.join(example['parent_formulas']) if example['parent_formulas'] else 'n/a'}",
         f"Summary: {example['summary']}",
     ]
+
+    if example.get("objective_gap_vs_paired_positive") is not None:
+        lines.append(
+            f"Objective gap vs paired positive: {example['objective_gap_vs_paired_positive']:.6f} eV/atom"
+        )
 
     if include_pre_relax and example.get("pre_relax_structure_text"):
         lines.extend([
@@ -347,24 +645,87 @@ def _render_memory_example(example: Dict[str, Any], fmt: str, include_pre_relax:
     return "\n".join(lines)
 
 
+def _render_trajectory_lesson(lesson: Dict[str, Any], fmt: str) -> str:
+    positive = lesson["positive"]
+    negative = lesson.get("negative")
+
+    lines = [
+        f"[LESSON {lesson['lesson_rank']} | FAMILY F{lesson['family_id']}]",
+        f"Family size: {lesson['family_size']}",
+        f"Summary: {lesson['summary']}",
+        f"Positive anchor structure_id={positive['structure_id']} objective={positive['objective']:.6f} eV/atom",
+    ]
+
+    if positive.get("pre_relax_structure_text"):
+        lines.extend([
+            f"Positive proposal before relaxation ({fmt}):",
+            f"```{fmt}",
+            positive["pre_relax_structure_text"],
+            "```",
+        ])
+    if positive.get("post_relax_structure_text"):
+        lines.extend([
+            f"Positive relaxed outcome ({fmt}):",
+            f"```{fmt}",
+            positive["post_relax_structure_text"],
+            "```",
+        ])
+
+    if negative:
+        lines.append(
+            f"Hard negative structure_id={negative['structure_id']} objective={negative['objective']:.6f} eV/atom"
+        )
+        if negative.get("pre_relax_structure_text"):
+            lines.extend([
+                f"Hard negative proposal before relaxation ({fmt}):",
+                f"```{fmt}",
+                negative["pre_relax_structure_text"],
+                "```",
+            ])
+        if negative.get("post_relax_structure_text"):
+            lines.extend([
+                f"Hard negative relaxed outcome ({fmt}):",
+                f"```{fmt}",
+                negative["post_relax_structure_text"],
+                "```",
+            ])
+
+    return "\n".join(lines)
+
+
 def render_memory_block(
     bundle: Dict[str, Any],
     fmt: str,
     include_pre_relax: bool = False,
 ) -> str:
-    """Render top-k and worst-k memories into a prompt-ready text block."""
+    """Render diverse positives, hard negatives, and trajectory lessons into prompt text."""
     lines = [
         f"Target composition: {bundle['compound']}",
         f"Memory source: {bundle['source_trajectory_dir']}",
-        "Positive examples: lower objective / lower e_hull_distance is better.",
+        f"Eligible trajectory records: {bundle['selection_summary']['num_records_eligible']}",
+        f"Identified structure families: {bundle['selection_summary']['num_families']}",
+        "Family overview:",
     ]
 
+    for family in bundle.get("family_summary", [])[: max(bundle.get("selected_top_k", 0), 1)]:
+        lines.append(
+            f"- FAMILY F{family['family_id']}: size={family['size']}, "
+            f"best_objective={family['best_objective']:.6f} eV/atom, "
+            f"best_structure_id={family['best_structure_id']}"
+        )
+
+    lines.extend(["", "Diverse positive family anchors:"])
     for example in bundle.get("top_examples", []):
         lines.extend(["", _render_memory_example(example, fmt, include_pre_relax)])
 
-    lines.extend(["", "Negative examples: these structures were rejected or much higher in energy."])
+    lines.extend(["", "Structurally related hard negatives:"])
     for example in bundle.get("worst_examples", []):
         lines.extend(["", _render_memory_example(example, fmt, include_pre_relax)])
+
+    if bundle.get("trajectory_lessons"):
+        lines.extend(["", "Trajectory lessons (proposal -> relaxation -> score):"])
+        for lesson in bundle.get("trajectory_lessons", []):
+            lines.extend(["", _render_trajectory_lesson(lesson, fmt)])
 
     return "\n".join(lines).strip()
 
@@ -500,6 +861,31 @@ def load_csp_reference_structures(
 
     return matching_structures[:max_structures]
 
+
+def collect_memory_structure_pool(bundle: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """Return memory structures as runtime objects for similarity checking."""
+    pool = []
+    seen = set()
+    for label in ["top_examples", "worst_examples"]:
+        for example in bundle.get(label, []):
+            structure_id = example.get("structure_id")
+            if structure_id in seen:
+                continue
+            structure = _structure_from_serialized(
+                example.get("chosen_structure_json"),
+                fallback_text=example.get("chosen_structure_text", ""),
+            )
+            if structure is None:
+                continue
+            pool.append({
+                "source_type": f"memory_{example['memory_label']}",
+                "source_id": structure_id,
+                "family_id": example.get("family_id"),
+                "structure": structure,
+                "summary": example.get("summary", ""),
+            })
+            seen.add(structure_id)
+    return pool
 
 
 def build_csp_memory_prompts(

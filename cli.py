@@ -42,6 +42,14 @@ Example usage:
                            help="LLM model to use")
     common_args.add_argument("--temperature", type=float, default=1.0, help="Temperature for LLM (default: 1.0)")
     common_args.add_argument("--max-tokens", type=int, default=8000, help="Max tokens for LLM (default: 8000)")
+    common_args.add_argument("--mlip", type=str, default="mattersim", choices=["chgnet", "mattersim", "orb-v3"],
+                           help="Machine learning interatomic potential backend (default: mattersim)")
+    common_args.add_argument("--mlip-load-path", type=str, default=None,
+                           help="Optional checkpoint path/name passed to the MLIP backend")
+    common_args.add_argument("--ppd-path", type=str, default="data/2023-02-07-ppd-mp.pkl.gz",
+                           help="Path to patched phase diagram file")
+    common_args.add_argument("--device", type=str, default="cuda:0",
+                           help="Device for MLIP computation (default: cuda:0)")
 
     # Crystal Structure Generation (CSG) mode
     csg_parser = subparsers.add_parser(
@@ -73,7 +81,7 @@ Example usage:
         help="Crystal Structure Prediction - Predict ground state structures"
     )
     csp_parser.add_argument("--compound", type=str, required=True,
-                          choices=["Ag6O2", "Bi2F8", "Co2Sb2", "Co4B2", "Cr4Si4", "KZnF3", "Sr2O4", "YMg3"],
+                          choices=["Ag6O2", "Bi2F8", "Co2Sb2", "Co4B2", "Cr4Si4", "KZnF3", "Na3AlCl6", "Sr2O4", "YMg3"],
                           help="Target compound for structure prediction")
     csp_parser.add_argument("--population-size", type=int, default=100,
                           help="Population size (default: 100)")
@@ -129,12 +137,14 @@ Example usage:
                               help="Experiment name (used when --results-path is specified)")
     analyze_parser.add_argument("--limit", type=int, default=0,
                            help="Limit number of structures to evaluate (0 = all, for faster testing)")
-    analyze_parser.add_argument("--mlip", type=str, default="chgnet",
-                           help="Machine learning interatomic potential (default: chgnet)")
+    analyze_parser.add_argument("--mlip", type=str, default="mattersim", choices=["chgnet", "mattersim", "orb-v3"],
+                           help="Machine learning interatomic potential backend (default: mattersim)")
+    analyze_parser.add_argument("--mlip-load-path", type=str, default=None,
+                           help="Optional checkpoint path/name passed to the MLIP backend")
     analyze_parser.add_argument("--ppd-path", type=str, default="data/2023-02-07-ppd-mp.pkl.gz",
                            help="Path to patched phase diagram file")
-    analyze_parser.add_argument("--device", type=str, default="cuda", choices=["cuda", "cpu"],
-                           help="Device for computation (default: cuda)")
+    analyze_parser.add_argument("--device", type=str, default="cuda:0",
+                           help="Device for computation (default: cuda:0)")
     analyze_parser.add_argument("--opt-goal", choices=["e_hull_distance", "bulk_modulus_relaxed", "multi-obj"],
                            default="e_hull_distance", help="Optimization goal (default: e_hull_distance)")
     analyze_parser.add_argument("--save-label", type=str, default=None,

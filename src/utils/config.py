@@ -171,20 +171,28 @@ Output your ground state polymorph prediction below:
 """
 
 
-PROMPT_PATTERN_CSP_MEMORY_ZEROSHOT = """You are an expert computational materials scientist specializing in crystal structure prediction. Your task is to predict the ground state crystal structure of {compound}.
+PROMPT_PATTERN_CSP_MEMORY_ZEROSHOT = """You are an expert computational materials scientist specializing in crystal structure prediction. Your task is to predict low-energy crystal structures for {compound}.
 
-You are given memory distilled from a previous evolutionary search on the same composition. Positive memories correspond to low-energy structures that survived selection. Negative memories correspond to high-energy structures that were rejected. Learn the structural patterns associated with success and failure, but do not copy any memory example verbatim.
+You are given trajectory memory distilled from an earlier evolutionary search on the same composition. The memory contains three kinds of information:
+1. Diverse positive family anchors: low-energy representatives from different structure families
+2. Hard negatives: structurally plausible but higher-energy candidates, often from the same family as a good structure
+3. Trajectory lessons: proposal before relaxation -> relaxed outcome -> final score
+
+Treat the memory as a set of lessons, not templates. Infer what structural edits tend to survive relaxation well, and infer what motifs tend to relax into worse outcomes. Do not copy any memory structure verbatim and do not output a symmetry-equivalent or near-duplicate variant of any memory example.
 
 Trajectory memory:
 {memory}
 
-Now propose {rep_size} distinct, physically realistic polymorphs for {compound}. Focus on motifs that resemble the positive memories and avoid motifs that resemble the negative memories.
+Now propose {rep_size} distinct, physically realistic polymorphs for {compound}.
 
-Key considerations for each structure:
+Required constraints for each structure:
 1. Keep the exact target composition {compound}
-2. Ensure reasonable coordination, bond lengths, and lattice geometry
-3. Avoid isolated atoms, overlapping atoms, and clearly high-energy motifs
-4. Prefer motifs that are compatible with the lower-energy memories after relaxation
+2. Maintain chemically reasonable coordination, bond lengths, angles, and lattice geometry
+3. Avoid isolated atoms, overlapping atoms, and obviously unstable motifs
+4. Each proposal must differ from every memory example in at least two aspects chosen from: lattice aspect ratios or angles, volume per atom, cation ordering, anion framework distortion, local coordination distortion, or symmetry-breaking pattern
+5. If multiple structures are requested, they must also differ from one another in at least two aspects from the same list
+6. Use the memory to extrapolate beyond the observed minima rather than reproducing them
+7. Favor proposals that are likely to relax into low-energy structures, not just structures that already look like the best relaxed memory example
 
 Format requirements:
 Each proposed structure must be formatted in JSON with the following structure:
@@ -202,13 +210,13 @@ IMPORTANT: Please output only the structure data in clean JSON format with no ad
 Output your ground state polymorph prediction below:
 """
 
-PROMPT_PATTERN_CSP_MEMORY_REF = """You are an expert computational materials scientist specializing in crystal structure prediction. Your task is to predict the ground state crystal structure of {compound}.
+PROMPT_PATTERN_CSP_MEMORY_REF = """You are an expert computational materials scientist specializing in crystal structure prediction. Your task is to predict low-energy crystal structures for {compound}.
 
 You are given two information sources:
-1. Reference structures that illustrate plausible structure motifs for this composition class
-2. Trajectory memory distilled from a previous evolutionary search on the same composition, where positive memories are low-energy survivors and negative memories are rejected high-energy structures
+1. Reference structures that indicate broad motif families for this composition class
+2. Trajectory memory distilled from an earlier evolutionary search on the same composition, including diverse positives, hard negatives, and proposal-to-relaxation lessons
 
-Use both sources together: use the references for broad motif inspiration, and use the trajectory memory to prefer patterns associated with lower energy after evaluation. Do not copy any structure verbatim.
+Use the references for broad motif coverage, and use the trajectory memory to infer which structural edits improve or worsen the relaxed energy. Treat both sources as lessons, not templates. Do not copy any reference or memory structure verbatim and do not output a symmetry-equivalent or near-duplicate variant of any provided structure.
 
 Reference structures:
 {references}
@@ -216,13 +224,16 @@ Reference structures:
 Trajectory memory:
 {memory}
 
-Now propose {rep_size} distinct, physically realistic polymorphs for {compound}. Focus on motifs that resemble the positive memories and avoid motifs that resemble the negative memories.
+Now propose {rep_size} distinct, physically realistic polymorphs for {compound}.
 
-Key considerations for each structure:
+Required constraints for each structure:
 1. Keep the exact target composition {compound}
-2. Ensure reasonable coordination, bond lengths, and lattice geometry
-3. Avoid isolated atoms, overlapping atoms, and clearly high-energy motifs
-4. Prefer motifs that are compatible with the lower-energy memories after relaxation
+2. Maintain chemically reasonable coordination, bond lengths, angles, and lattice geometry
+3. Avoid isolated atoms, overlapping atoms, and obviously unstable motifs
+4. Each proposal must differ from every reference and memory example in at least two aspects chosen from: lattice aspect ratios or angles, volume per atom, cation ordering, anion framework distortion, local coordination distortion, or symmetry-breaking pattern
+5. If multiple structures are requested, they must also differ from one another in at least two aspects from the same list
+6. Use the trajectory lessons to extrapolate beyond the observed minima rather than reproducing them
+7. Favor proposals that are likely to relax into low-energy structures, not just structures that already look like the best relaxed memory example
 
 Format requirements:
 Each proposed structure must be formatted in JSON with the following structure:
